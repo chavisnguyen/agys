@@ -13,23 +13,23 @@ class Agys < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/chavisnguyen/agys/releases/download/v1.0.22/agys-darwin-arm64.tar.gz"
-      sha256 "ef5001afcceee4843b5b558f973efa5f701f38a9e6b068a826239f1e6fcb9b15"
+      url "https://github.com/chavisnguyen/agys/releases/download/v1.0.23/agys-darwin-arm64.tar.gz"
+      sha256 "795ec2f82aa9bf8a07b6a787a6f7a972a71504ddccbe01b48b989d0deccec9b2"
     end
     on_intel do
-      url "https://github.com/chavisnguyen/agys/releases/download/v1.0.22/agys-darwin-amd64.tar.gz"
-      sha256 "deff22c590c2346509ab9347c8c92d4ed83740ec090e72a9a84dcd27cb27ec12"
+      url "https://github.com/chavisnguyen/agys/releases/download/v1.0.23/agys-darwin-amd64.tar.gz"
+      sha256 "5022db54135878d09e20c2042378bb1a6f8ffb9a8a96a9b877964b1705256b6f"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/chavisnguyen/agys/releases/download/v1.0.22/agys-linux-arm64.tar.gz"
-      sha256 "24ad20a22523511cd60c7d3660d998ba12b3c405855a2b63c7aef90ba0ec76e4"
+      url "https://github.com/chavisnguyen/agys/releases/download/v1.0.23/agys-linux-arm64.tar.gz"
+      sha256 "413faf50158c91ef49a8a8c4390f24738c6b91f85352a7066b2a58425338e502"
     end
     on_intel do
-      url "https://github.com/chavisnguyen/agys/releases/download/v1.0.22/agys-linux-amd64.tar.gz"
-      sha256 "ba02c2c5dc11b79cd6d93f48fcbcce5cd9f474f7ae2b415471a87ab96a3da00d"
+      url "https://github.com/chavisnguyen/agys/releases/download/v1.0.23/agys-linux-amd64.tar.gz"
+      sha256 "0b65fb069239b90ce54bbeda3cc173eb4deb0acec4c40b2093aaf3fc7d053c79"
     end
   end
 
