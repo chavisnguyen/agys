@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -17,9 +19,7 @@ import (
 
 const (
 	oauthTokenURL   = "https://oauth2.googleapis.com/token"
-	modelsEndpoint  = "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"
 	quotaSummaryURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-	userAgent       = "antigravity/1.0.0 darwin/arm64"
 	// quotaSummaryUserAgent must look like a recent Antigravity Hub build or the
 	// backend silently omits the "Gemini Models" bucket group from the response.
 	quotaSummaryUserAgent = "antigravity/hub/2.24.0 (aidev_client; os_type=darwin; arch=arm64; cl=1000335682)"
@@ -108,18 +108,102 @@ type QuotaSummaryResponse struct {
 	Groups []QuotaGroup `json:"groups"`
 }
 
-type ModelQuotaInfo struct {
-	RemainingFraction float64 `json:"remainingFraction"`
-	ResetTime         string  `json:"resetTime"`
+var apiErrorCodeRegex = regexp.MustCompile(`\(#(\d+)\)`)
+
+// QuotaAPIError represents a structured HTTP/RPC error returned by the quota API.
+type QuotaAPIError struct {
+	StatusCode int
+	Status     string // e.g. "PERMISSION_DENIED"
+	Reason     string // e.g. "SUBSCRIPTION_REQUIRED"
+	ErrorCode  string // e.g. "#3501"
+	Message    string // human-readable error message or raw response body
 }
 
-type ModelDetail struct {
-	DisplayName string          `json:"displayName"`
-	QuotaInfo   *ModelQuotaInfo `json:"quotaInfo"`
+func parseQuotaAPIError(statusCode int, body []byte) *QuotaAPIError {
+	apiErr := &QuotaAPIError{StatusCode: statusCode}
+
+	var envelope struct {
+		Error struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			Status  string `json:"status"`
+			Details []struct {
+				Reason   string            `json:"reason"`
+				Metadata map[string]string `json:"metadata"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+
+	if json.Unmarshal(body, &envelope) == nil && (envelope.Error.Status != "" || envelope.Error.Message != "" || envelope.Error.Code != 0) {
+		if envelope.Error.Code != 0 {
+			apiErr.StatusCode = envelope.Error.Code
+		}
+		apiErr.Status = strings.TrimSpace(envelope.Error.Status)
+		apiErr.Message = strings.TrimSpace(envelope.Error.Message)
+		for _, d := range envelope.Error.Details {
+			if d.Reason != "" {
+				apiErr.Reason = strings.TrimSpace(d.Reason)
+				break
+			}
+		}
+		if m := apiErrorCodeRegex.FindStringSubmatch(apiErr.Message); len(m) > 1 {
+			apiErr.ErrorCode = "#" + m[1]
+		} else {
+			for _, d := range envelope.Error.Details {
+				if num := strings.TrimSpace(d.Metadata["error_number"]); num != "" {
+					apiErr.ErrorCode = "#" + num
+					break
+				}
+			}
+		}
+		return apiErr
+	}
+
+	apiErr.Message = strings.TrimSpace(string(body))
+	return apiErr
 }
 
-type AvailableModelsResponse struct {
-	Models map[string]ModelDetail `json:"models"`
+// Summary returns a concise diagnostic label such as
+// "403 PERMISSION_DENIED (SUBSCRIPTION_REQUIRED, #3501)".
+func (e *QuotaAPIError) Summary() string {
+	var headParts []string
+	if e.StatusCode != 0 {
+		headParts = append(headParts, fmt.Sprintf("%d", e.StatusCode))
+	}
+	if e.Status != "" {
+		headParts = append(headParts, e.Status)
+	}
+	head := strings.Join(headParts, " ")
+	if head == "" {
+		head = "API error"
+	}
+
+	var detailParts []string
+	if e.Reason != "" {
+		detailParts = append(detailParts, e.Reason)
+	}
+	if e.ErrorCode != "" {
+		detailParts = append(detailParts, e.ErrorCode)
+	}
+	if len(detailParts) > 0 {
+		return fmt.Sprintf("%s (%s)", head, strings.Join(detailParts, ", "))
+	}
+	if e.Message != "" {
+		msg := strings.Join(strings.Fields(e.Message), " ")
+		if len(msg) > 120 {
+			msg = msg[:117] + "..."
+		}
+		return fmt.Sprintf("%s: %s", head, msg)
+	}
+	return head
+}
+
+func (e *QuotaAPIError) Error() string {
+	summary := e.Summary()
+	if e.Message == "" || strings.Contains(summary, e.Message) {
+		return summary
+	}
+	return fmt.Sprintf("%s: %s", summary, e.Message)
 }
 
 func getFreshAccessToken(ctx context.Context, refreshToken, fallbackAccessToken string) (string, error) {
@@ -200,104 +284,29 @@ func fetchProfileQuota(ctx context.Context, tokenFile string) ProfileQuota {
 	}
 
 	// Primary path: retrieveUserQuotaSummary returns both 5h and weekly buckets in
-	// a single call (same source used by `agy -p /usage`).
+	// a single call (same source used by `agy -p /usage`). Do not fall back to
+	// legacy endpoints if this fails; surface the exact error.
 	summary, statusCode, summaryErr := fetchQuotaSummary(ctx, accessToken)
 	if statusCode == http.StatusUnauthorized && usedCachedToken && tokFile.Token.RefreshToken != "" {
-		if freshToken, err := getFreshAccessToken(ctx, tokFile.Token.RefreshToken, ""); err == nil {
-			accessToken = freshToken
-			usedCachedToken = false
-			summary, statusCode, summaryErr = fetchQuotaSummary(ctx, accessToken)
+		freshToken, refreshErr := getFreshAccessToken(ctx, tokFile.Token.RefreshToken, "")
+		if refreshErr != nil {
+			return ProfileQuota{Err: refreshErr}
 		}
+		accessToken = freshToken
+		summary, _, summaryErr = fetchQuotaSummary(ctx, accessToken)
 	}
-	if summaryErr == nil && summary != nil {
-		var quota ProfileQuota
-		applyQuotaSummary(&quota, summary)
-		if quota.ClaudeHasSummary || quota.GeminiHasSummary {
-			return quota
-		}
-	}
-
-	// Fallback path: fetchAvailableModels for older accounts or if quota summary is unavailable.
-	fallbackQuota := fetchAvailableModelsQuota(ctx, accessToken, tokFile.Token.RefreshToken, usedCachedToken)
-	if fallbackQuota.Err != nil && summaryErr != nil {
+	if summaryErr != nil {
 		return ProfileQuota{Err: summaryErr}
 	}
-	return fallbackQuota
-}
-
-func fetchAvailableModelsQuota(ctx context.Context, accessToken, refreshToken string, allowRetry bool) ProfileQuota {
-	req, err := http.NewRequestWithContext(ctx, "POST", modelsEndpoint, bytes.NewBuffer([]byte("{}")))
-	if err != nil {
-		return ProfileQuota{Err: err}
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := quotaHTTPClient.Do(req)
-	if err != nil {
-		return ProfileQuota{Err: err}
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusUnauthorized && allowRetry && refreshToken != "" {
-		if freshToken, err := getFreshAccessToken(ctx, refreshToken, ""); err == nil {
-			req2, err2 := http.NewRequestWithContext(ctx, "POST", modelsEndpoint, bytes.NewBuffer([]byte("{}")))
-			if err2 == nil {
-				req2.Header.Set("Authorization", "Bearer "+freshToken)
-				req2.Header.Set("Content-Type", "application/json")
-				req2.Header.Set("User-Agent", userAgent)
-				if resp2, err3 := quotaHTTPClient.Do(req2); err3 == nil {
-					defer resp2.Body.Close()
-					resp = resp2
-				}
-			}
-		}
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return ProfileQuota{Err: fmt.Errorf("api error (%d): %s", resp.StatusCode, string(body))}
-	}
-
-	var modelsResp AvailableModelsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&modelsResp); err != nil {
-		return ProfileQuota{Err: err}
+	if summary == nil {
+		return ProfileQuota{Err: fmt.Errorf("quota summary api returned empty response")}
 	}
 
 	var quota ProfileQuota
-	if m, ok := modelsResp.Models["claude-sonnet-4-6"]; ok && m.QuotaInfo != nil {
-		quota.ClaudeRemaining = m.QuotaInfo.RemainingFraction
-		quota.ClaudeResetTime = cleanResetTime(m.QuotaInfo.ResetTime)
-	} else if m, ok := modelsResp.Models["claude-opus-4-6-thinking"]; ok && m.QuotaInfo != nil {
-		quota.ClaudeRemaining = m.QuotaInfo.RemainingFraction
-		quota.ClaudeResetTime = cleanResetTime(m.QuotaInfo.ResetTime)
-	} else {
-		for id, m := range modelsResp.Models {
-			if strings.HasPrefix(id, "claude-") && m.QuotaInfo != nil {
-				quota.ClaudeRemaining = m.QuotaInfo.RemainingFraction
-				quota.ClaudeResetTime = cleanResetTime(m.QuotaInfo.ResetTime)
-				break
-			}
-		}
+	applyQuotaSummary(&quota, summary)
+	if !quota.ClaudeHasSummary && !quota.GeminiHasSummary {
+		return ProfileQuota{Err: fmt.Errorf("quota summary api returned no model groups (%d group(s))", len(summary.Groups))}
 	}
-
-	if m, ok := modelsResp.Models["gemini-3.8-flash-tiered"]; ok && m.QuotaInfo != nil {
-		quota.GeminiRemaining = m.QuotaInfo.RemainingFraction
-		quota.GeminiResetTime = cleanResetTime(m.QuotaInfo.ResetTime)
-	} else if m, ok := modelsResp.Models["gemini-2.5-pro"]; ok && m.QuotaInfo != nil {
-		quota.GeminiRemaining = m.QuotaInfo.RemainingFraction
-		quota.GeminiResetTime = cleanResetTime(m.QuotaInfo.ResetTime)
-	} else {
-		for id, m := range modelsResp.Models {
-			if strings.HasPrefix(id, "gemini-") && m.QuotaInfo != nil {
-				quota.GeminiRemaining = m.QuotaInfo.RemainingFraction
-				quota.GeminiResetTime = cleanResetTime(m.QuotaInfo.ResetTime)
-				break
-			}
-		}
-	}
-
 	return quota
 }
 
@@ -320,12 +329,12 @@ func fetchQuotaSummary(ctx context.Context, accessToken string) (*QuotaSummaryRe
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, resp.StatusCode, fmt.Errorf("quota summary api error (%d): %s", resp.StatusCode, string(body))
+		return nil, resp.StatusCode, parseQuotaAPIError(resp.StatusCode, body)
 	}
 
 	var summary QuotaSummaryResponse
 	if err := json.NewDecoder(resp.Body).Decode(&summary); err != nil {
-		return nil, resp.StatusCode, err
+		return nil, resp.StatusCode, fmt.Errorf("failed to decode quota summary response: %w", err)
 	}
 	return &summary, resp.StatusCode, nil
 }
@@ -448,7 +457,14 @@ func fetchAllProfilesQuota(profiles []ProfileInfo, timeout time.Duration) map[st
 
 func formatQuotaBadge(fraction float64, err error) string {
 	if err != nil {
-		return colorize("N/A", ColorDim)
+		var apiErr *QuotaAPIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode != 0 {
+			return colorize(fmt.Sprintf("❌ %d", apiErr.StatusCode), ColorRed)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return colorize("❌ timeout", ColorRed)
+		}
+		return colorize("❌ error", ColorRed)
 	}
 	pct := fraction * 100
 	str := fmt.Sprintf("%5.1f%%", pct)
@@ -460,38 +476,44 @@ func formatQuotaBadge(fraction float64, err error) string {
 	return colorize("🔴 "+str, ColorRed)
 }
 
-// formatQuotaErrorShort summarizes a quota fetch error into a short tag for UI display.
+// formatQuotaErrorShort formats a quota fetch error into an explicit,
+// diagnostic summary without masking HTTP codes, reasons, or error details.
 func formatQuotaErrorShort(err error) string {
 	if err == nil {
 		return ""
 	}
-	msg := err.Error()
-	lower := strings.ToLower(msg)
-	switch {
-	case strings.Contains(msg, "Verify your account"):
-		return "verify account"
-	case strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "timeout"):
-		return "timeout"
-	case strings.Contains(lower, "no refresh_token"):
-		return "no token"
-	case strings.Contains(lower, "invalid_grant"):
-		return "token expired"
-	case strings.Contains(lower, "token refresh failed"):
-		return "auth refresh failed"
-	case strings.Contains(lower, "api error (401)") || strings.Contains(lower, "api error (403)"):
-		return "auth error"
-	case strings.Contains(lower, "api error (429)"):
-		return "rate limited"
-	case strings.Contains(lower, "api error (5"):
-		return "server error"
-	case strings.Contains(lower, "no such host") || strings.Contains(lower, "connection") || strings.Contains(lower, "dial tcp") || strings.Contains(lower, "network"):
-		return "network error"
-	default:
-		return "unavailable"
+	var apiErr *QuotaAPIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Summary()
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout (context deadline exceeded)"
+	}
+	msg := strings.Join(strings.Fields(err.Error()), " ")
+	if msg == "" {
+		return "unknown error"
+	}
+	return msg
+}
+
+// formatQuotaErrorDetail returns the accompanying error message when it adds
+// detail beyond formatQuotaErrorShort (e.g., the server's explanation for a 403).
+func formatQuotaErrorDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	var apiErr *QuotaAPIError
+	if errors.As(err, &apiErr) && apiErr.Message != "" && !strings.Contains(apiErr.Summary(), apiErr.Message) {
+		return strings.Join(strings.Fields(apiErr.Message), " ")
+	}
+	return ""
 }
 
 func formatQuotaReset(resetStr string) string {
+	return formatQuotaResetForRemaining(resetStr, 0)
+}
+
+func formatQuotaResetForRemaining(resetStr string, remaining float64) string {
 	if resetStr == "" {
 		return ""
 	}
@@ -520,7 +542,7 @@ func formatQuotaReset(resetStr string) string {
 		return fmt.Sprintf(" (resets %s %s [5h])", local.Format("15:04"), durStr)
 	}
 
-	// Weekly Cap (diff > 5h15m)
+	// Weekly window (diff > 5h15m)
 	days := int((diff + 12*time.Hour).Hours() / 24)
 	leftStr := ""
 	if days > 1 {
@@ -530,7 +552,11 @@ func formatQuotaReset(resetStr string) string {
 	} else {
 		leftStr = fmt.Sprintf("%dh left", int(diff.Hours()))
 	}
-	return fmt.Sprintf(" (resets %s, %s [Weekly Cap ⚠️])", local.Format("02 Jan 15:04"), leftStr)
+	tag := "1w"
+	if remaining < 0.05 {
+		tag = "Weekly Cap ⚠️"
+	}
+	return fmt.Sprintf(" (resets %s, %s [%s])", local.Format("02 Jan 15:04"), leftStr, tag)
 }
 
 // formatQuotaBar renders a fixed-width progress bar for a remaining fraction

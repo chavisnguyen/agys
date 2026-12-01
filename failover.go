@@ -1,9 +1,7 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -80,20 +78,14 @@ func profileInCooldown(name string) bool {
 }
 
 // detectFallbackProfile guesses the exhausted account when the runner could not pin one at
-// launch: the active profile, else the token's email, else an email found in the log line.
+// launch: the active profile, else the active token's email (file or Keychain),
+// else an email found in the log line.
 func detectFallbackProfile(sourceLine string) string {
-	paths := getPaths()
 	if name := currentActiveProfileName(); name != "" {
 		return name
 	}
-	if info, _ := readTokenInfo(paths.TokenPath); info != nil && info.Email != "" && info.Email != "Unknown email" {
+	if info, _, _ := readActiveTokenInfo(); info != nil && info.Email != "" && info.Email != "Unknown email" {
 		return info.Email
-	}
-	if raw, err := os.ReadFile(paths.TokenPath); err == nil {
-		var tf OAuthTokenFile
-		if json.Unmarshal(raw, &tf) == nil && tf.IDTokenEmail != "" {
-			return tf.IDTokenEmail
-		}
 	}
 	emailRegex := regexp.MustCompile(`email=([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})`)
 	if m := emailRegex.FindStringSubmatch(sourceLine); len(m) > 1 {

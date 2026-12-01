@@ -67,13 +67,7 @@ func syncActiveTokenToSavedProfile() {
 	if activeName == "" {
 		return
 	}
-	profPath := filepath.Join(paths.ProfilesDir, activeName+".json")
-	if _, err := os.Stat(profPath); err != nil {
-		return
-	}
-	if tokInfo, err := readTokenInfo(paths.TokenPath); err == nil && tokInfo != nil && tokInfo.RefreshToken != "" {
-		_ = copyFile(paths.TokenPath, profPath, 0600)
-	}
+	syncActiveTokenToProfile(activeName)
 }
 
 func cmdExport(args []string) {

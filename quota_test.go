@@ -3,6 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +25,7 @@ func TestFormatQuotaReset(t *testing.T) {
 		t.Errorf("formatQuotaReset(2h) = %q, expected relative duration", out2h)
 	}
 
-	// 2. Beyond 5h15m (e.g. 4 days) -> [Weekly Cap ⚠️]
+	// 2. Beyond 5h15m (e.g. 4 days) -> [Weekly Cap ⚠️] when depleted, [1w] when healthy
 	t4d := now.Add(4 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	out4d := formatQuotaReset(t4d)
 	if !strings.Contains(out4d, "[Weekly Cap ⚠️]") {
@@ -29,6 +33,13 @@ func TestFormatQuotaReset(t *testing.T) {
 	}
 	if !strings.Contains(out4d, "4d left") {
 		t.Errorf("formatQuotaReset(4d) = %q, expected '4d left'", out4d)
+	}
+	out4dHealthy := formatQuotaResetForRemaining(t4d, 1.0)
+	if strings.Contains(out4dHealthy, "Weekly Cap") {
+		t.Errorf("formatQuotaResetForRemaining(4d, 1.0) = %q, must not show Weekly Cap when healthy", out4dHealthy)
+	}
+	if !strings.Contains(out4dHealthy, "[1w]") {
+		t.Errorf("formatQuotaResetForRemaining(4d, 1.0) = %q, expected '[1w]'", out4dHealthy)
 	}
 
 	// 3. Past due -> reset pending
@@ -175,14 +186,92 @@ func TestApplyQuotaSummaryDerivesEffectiveWindows(t *testing.T) {
 	}
 }
 
+func TestParseAndFormatQuotaAPIError(t *testing.T) {
+	body := []byte(`{
+  "error": {
+    "code": 403,
+    "message": "You do not have a valid license of this product. Please contact your administrator to request a license. (#3501)",
+    "status": "PERMISSION_DENIED",
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "reason": "SUBSCRIPTION_REQUIRED",
+        "domain": "cloudaicompanion.googleapis.com",
+        "metadata": { "error_number": "1001" }
+      }
+    ]
+  }
+}`)
+
+	apiErr := parseQuotaAPIError(403, body)
+	wantSummary := "403 PERMISSION_DENIED (SUBSCRIPTION_REQUIRED, #3501)"
+	if got := apiErr.Summary(); got != wantSummary {
+		t.Errorf("Summary() = %q, want %q", got, wantSummary)
+	}
+	if got := formatQuotaErrorShort(apiErr); got != wantSummary {
+		t.Errorf("formatQuotaErrorShort(apiErr) = %q, want %q", got, wantSummary)
+	}
+	if detail := formatQuotaErrorDetail(apiErr); !strings.Contains(detail, "You do not have a valid license") {
+		t.Errorf("formatQuotaErrorDetail(apiErr) = %q, want license explanation", detail)
+	}
+	if badge := formatQuotaBadge(0, apiErr); !strings.Contains(badge, "403") {
+		t.Errorf("formatQuotaBadge(0, apiErr) = %q, want status code 403", badge)
+	}
+
+	// Plain-text / non-JSON error must preserve HTTP code and body, never hide it.
+	plainErr := parseQuotaAPIError(502, []byte("bad gateway from upstream"))
+	if got := formatQuotaErrorShort(plainErr); !strings.Contains(got, "502") || !strings.Contains(got, "bad gateway") {
+		t.Errorf("plainErr summary = %q, want 502 and body text", got)
+	}
+}
+
 func TestFormatQuotaErrorShort(t *testing.T) {
-	if got := formatQuotaErrorShort(context.DeadlineExceeded); got != "timeout" {
+	if got := formatQuotaErrorShort(context.DeadlineExceeded); !strings.Contains(got, "timeout") {
 		t.Errorf("got %q, want timeout", got)
 	}
-	if got := formatQuotaErrorShort(errors.New("quota summary api error (401): unauthorized")); got != "auth error" {
-		t.Errorf("got %q, want auth error", got)
+	raw := errors.New("token refresh failed (400): invalid_grant")
+	if got := formatQuotaErrorShort(raw); got != raw.Error() {
+		t.Errorf("got %q, want verbatim error %q", got, raw.Error())
 	}
-	if got := formatQuotaErrorShort(errors.New("token refresh failed (400): invalid_grant")); got != "token expired" {
-		t.Errorf("got %q, want token expired", got)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestFetchProfileQuota_NoFallbackOnAPIError(t *testing.T) {
+	dir := t.TempDir()
+	tokPath := filepath.Join(dir, "mm.json")
+	future := time.Now().Add(30 * time.Minute).UTC().Format(time.RFC3339)
+	tokJSON := `{"token":{"access_token":"test-access","refresh_token":"test-refresh","expiry":"` + future + `"}}`
+	if err := os.WriteFile(tokPath, []byte(tokJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	origTransport := quotaHTTPClient.Transport
+	defer func() { quotaHTTPClient.Transport = origTransport }()
+
+	var calledURLs []string
+	quotaHTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calledURLs = append(calledURLs, req.URL.String())
+		body := `{"error":{"code":403,"message":"No license (#3501)","status":"PERMISSION_DENIED","details":[{"reason":"SUBSCRIPTION_REQUIRED"}]}}`
+		return &http.Response{
+			StatusCode: http.StatusForbidden,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	q := fetchProfileQuota(context.Background(), tokPath)
+	if len(calledURLs) != 1 || calledURLs[0] != quotaSummaryURL {
+		t.Fatalf("expected single call to %s with no fallback, got %v", quotaSummaryURL, calledURLs)
+	}
+	if q.Err == nil {
+		t.Fatalf("expected non-nil Err on 403 response")
+	}
+	if got := formatQuotaErrorShort(q.Err); got != "403 PERMISSION_DENIED (SUBSCRIPTION_REQUIRED, #3501)" {
+		t.Errorf("unexpected formatted error: %q", got)
 	}
 }

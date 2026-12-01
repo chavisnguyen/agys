@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-var Version = "v1.0.22"
+var Version = "v1.0.23"
 
 const (
 	repoOwner = "chavisnguyen"

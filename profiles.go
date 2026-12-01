@@ -177,17 +177,28 @@ func atomicWriteFile(dst string, data []byte, mode os.FileMode) error {
 	return os.Rename(tmpName, dst)
 }
 
-func readTokenInfo(filePath string) (*ProfileInfo, error) {
+func readTokenFile(filePath string) (*OAuthTokenFile, *ProfileInfo, error) {
 	raw, err := os.ReadFile(filePath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var tokenFile OAuthTokenFile
 	if err := json.Unmarshal(raw, &tokenFile); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
+	hash, _ := getFileSHA256(filePath)
+	info := buildProfileInfo(tokenFile, filePath, hash)
+	return &tokenFile, info, nil
+}
+
+func readTokenInfo(filePath string) (*ProfileInfo, error) {
+	_, info, err := readTokenFile(filePath)
+	return info, err
+}
+
+func buildProfileInfo(tokenFile OAuthTokenFile, filePath, hash string) *ProfileInfo {
 	email := "Unknown email"
 	name := "N/A"
 	sub := ""
@@ -231,8 +242,6 @@ func readTokenInfo(filePath string) (*ProfileInfo, error) {
 		}
 	}
 
-	hash, _ := getFileSHA256(filePath)
-
 	return &ProfileInfo{
 		Email:        email,
 		Name:         name,
@@ -242,7 +251,75 @@ func readTokenInfo(filePath string) (*ProfileInfo, error) {
 		IsValid:      isValid,
 		FilePath:     filePath,
 		Hash:         hash,
-	}, nil
+	}
+}
+
+func readKeychainTokenInfo() (*OAuthTokenFile, *ProfileInfo, error) {
+	raw := getKeychainPassword()
+	if raw == "" {
+		return nil, nil, fmt.Errorf("keychain token empty")
+	}
+	tokFile, _, err := parseKeychainToken(raw)
+	if err != nil || tokFile == nil {
+		return nil, nil, fmt.Errorf("failed to parse keychain token: %w", err)
+	}
+	return tokFile, buildProfileInfo(*tokFile, "", ""), nil
+}
+
+func sameAccount(a, b *ProfileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	hasEmailA := a.Email != "" && a.Email != "Unknown email"
+	hasEmailB := b.Email != "" && b.Email != "Unknown email"
+	if hasEmailA && hasEmailB {
+		if !strings.EqualFold(a.Email, b.Email) {
+			return false
+		}
+		if a.Sub != "" && b.Sub != "" && a.Sub != b.Sub {
+			return false
+		}
+		return true
+	}
+	if a.Sub != "" && b.Sub != "" {
+		return a.Sub == b.Sub
+	}
+	if a.RefreshToken != "" && b.RefreshToken != "" {
+		return a.RefreshToken == b.RefreshToken
+	}
+	return false
+}
+
+// readActiveTokenInfo resolves the live credentials from antigravity-oauth-token
+// and/or macOS Keychain. Returns (info, tokenFile, fromFile).
+func readActiveTokenInfo() (*ProfileInfo, *OAuthTokenFile, bool) {
+	paths := getPaths()
+	fileTok, fileInfo, fileErr := readTokenFile(paths.TokenPath)
+	kcTok, kcInfo, kcErr := readKeychainTokenInfo()
+
+	hasFile := fileErr == nil && fileInfo != nil
+	hasKC := kcErr == nil && kcInfo != nil
+
+	switch {
+	case hasFile && hasKC:
+		// agy reads keyringAuth first on macOS; if Keychain holds a different account
+		// or a newer access token expiry, treat Keychain as the live credentials.
+		if !sameAccount(fileInfo, kcInfo) {
+			return kcInfo, kcTok, false
+		}
+		fExp, fErr := time.Parse(time.RFC3339, fileTok.Token.Expiry)
+		kExp, kErr := time.Parse(time.RFC3339, kcTok.Token.Expiry)
+		if kErr == nil && (fErr != nil || kExp.After(fExp)) {
+			return kcInfo, kcTok, false
+		}
+		return fileInfo, fileTok, true
+	case hasFile:
+		return fileInfo, fileTok, true
+	case hasKC:
+		return kcInfo, kcTok, false
+	default:
+		return nil, nil, false
+	}
 }
 
 func sanitizeName(name string) string {
@@ -309,7 +386,7 @@ func getAllProfiles() ([]ProfileInfo, error) {
 	}
 
 	paths := getPaths()
-	activeInfo, _ := readTokenInfo(paths.TokenPath)
+	activeInfo, _, _ := readActiveTokenInfo()
 	cooldowns := loadCooldowns()
 
 	currentSaved := ""
@@ -392,8 +469,8 @@ func getAllProfiles() ([]ProfileInfo, error) {
 		}
 	}
 
-	// Fallback to currentSaved if active token couldn't be inspected
-	if activeIdx == -1 && currentSaved != "" {
+	// Fallback to currentSaved only if active credentials couldn't be inspected
+	if activeInfo == nil && currentSaved != "" {
 		for idx, p := range profiles {
 			if p.ProfileName == currentSaved {
 				activeIdx = idx
@@ -615,6 +692,46 @@ func syncKeychainFromTokenFile(tokenFile OAuthTokenFile, email string) error {
 	return setKeychainPassword(encoded)
 }
 
+// syncActiveTokenToProfile copies the live active credentials back into the
+// named profile file only when both belong to the same Google account.
+func syncActiveTokenToProfile(profileName string) {
+	profileName = sanitizeName(profileName)
+	if profileName == "" {
+		return
+	}
+	paths := getPaths()
+	profPath := filepath.Join(paths.ProfilesDir, profileName+".json")
+	prevTok, prevInfo, err := readTokenFile(profPath)
+	if err != nil || prevTok == nil || prevInfo == nil {
+		return
+	}
+
+	activeInfo, activeTok, fromFile := readActiveTokenInfo()
+	if activeInfo == nil || activeTok == nil || activeInfo.RefreshToken == "" {
+		return
+	}
+	if !sameAccount(activeInfo, prevInfo) {
+		return
+	}
+
+	if fromFile {
+		_ = copyFile(paths.TokenPath, profPath, 0600)
+		return
+	}
+
+	// Token came from Keychain: update token details while preserving any existing id_token on disk.
+	prevTok.Token = activeTok.Token
+	if prevTok.AuthMethod == "" {
+		prevTok.AuthMethod = activeTok.AuthMethod
+	}
+	if prevTok.IDTokenEmail == "" {
+		prevTok.IDTokenEmail = activeTok.IDTokenEmail
+	}
+	if data, err := json.MarshalIndent(prevTok, "", "  "); err == nil {
+		_ = atomicWriteFile(profPath, data, 0600)
+	}
+}
+
 func switchProfileByName(name string) error {
 	if err := ensureDirs(); err != nil {
 		return err
@@ -632,12 +749,7 @@ func switchProfileByName(name string) error {
 	if curData, err := os.ReadFile(paths.CurrentFile); err == nil {
 		prevName := strings.TrimSpace(string(curData))
 		if prevName != "" && prevName != name {
-			prevPath := filepath.Join(paths.ProfilesDir, prevName+".json")
-			if _, err := os.Stat(prevPath); err == nil {
-				if tokInfo, err := readTokenInfo(paths.TokenPath); err == nil && tokInfo != nil && tokInfo.RefreshToken != "" {
-					_ = copyFile(paths.TokenPath, prevPath, 0600)
-				}
-			}
+			syncActiveTokenToProfile(prevName)
 		}
 	}
 

@@ -73,11 +73,16 @@ func cmdSave(name string) {
 	}
 
 	paths := getPaths()
-	activeInfo, err := readTokenInfo(paths.TokenPath)
-	if err != nil {
+	activeInfo, activeTok, fromFile := readActiveTokenInfo()
+	if activeInfo == nil || activeTok == nil {
 		fmt.Println(colorize("❌ Error: Active token file not found at ~/.gemini/antigravity-cli/antigravity-oauth-token", ColorRed))
 		fmt.Println("   Please run `agy` to log in before saving a profile.")
 		return
+	}
+	if !fromFile {
+		if data, err := json.MarshalIndent(activeTok, "", "  "); err == nil {
+			_ = atomicWriteFile(paths.TokenPath, data, 0600)
+		}
 	}
 
 	reader := bufio.NewReader(os.Stdin)
@@ -212,40 +217,34 @@ func cmdNext() {
 	fmt.Println()
 }
 
-// printQuotaLine prints a model's quota as a progress bar. When the 5h/weekly
-// split from retrieveUserQuotaSummary is available it prints both windows on
-// two aligned bar lines; otherwise it falls back to a single combined-window
-// bar line using fetchAvailableModels' data.
-func printQuotaLine(modelLabel, prefix string, hasSummary bool, fiveH, weekly QuotaWindow, fallbackRemaining float64, fallbackResetTime string, err error) {
-	if err != nil {
-		label := "N/A"
-		if reason := formatQuotaErrorShort(err); reason != "" {
-			label += " (" + reason + ")"
-		}
-		fmt.Printf("%s%-6s : %s\n", prefix, modelLabel, colorize(label, ColorDim))
+// printQuotaError prints the explicit quota error for a profile without hiding
+// status codes, reasons, or explanatory messages.
+func printQuotaError(err error, prefix string) {
+	summary := formatQuotaErrorShort(err)
+	fmt.Printf("%sError  : %s\n", prefix, colorize("❌ "+summary, ColorRed))
+	if detail := formatQuotaErrorDetail(err); detail != "" {
+		fmt.Printf("%s         %s\n", prefix, colorize(detail, ColorYellow))
+	}
+}
+
+// printQuotaLine prints a model's 5h and weekly quota bars from retrieveUserQuotaSummary.
+func printQuotaLine(modelLabel, prefix string, hasSummary bool, fiveH, weekly QuotaWindow) {
+	if !hasSummary {
+		fmt.Printf("%s%-6s : %s\n", prefix, modelLabel, colorize("N/A (group missing in quota summary)", ColorYellow))
 		return
 	}
 
-	if hasSummary {
-		fiveHInfo := formatBucketResetCompact(fiveH.ResetTime, false)
-		fiveHRemaining := fiveH.Remaining
-		// The server sets disabled=true on the 5h bucket once the weekly limit is
-		// hit ("the 5-hour limit does not currently apply"). Nothing is usable
-		// then, so show 0% instead of the misleading 100%.
-		if fiveH.Disabled {
-			fiveHInfo = "blocked by weekly cap"
-			fiveHRemaining = 0
-		}
-		printQuotaBarLine(prefix, modelLabel+" 5h", fiveHRemaining, fiveHInfo)
-		printQuotaBarLine(prefix, modelLabel+" 1w", weekly.Remaining, formatBucketResetCompact(weekly.ResetTime, true))
-		return
+	fiveHInfo := formatBucketResetCompact(fiveH.ResetTime, false)
+	fiveHRemaining := fiveH.Remaining
+	// The server sets disabled=true on the 5h bucket once the weekly limit is
+	// hit ("the 5-hour limit does not currently apply"). Nothing is usable
+	// then, so show 0% instead of the misleading 100%.
+	if fiveH.Disabled {
+		fiveHInfo = "blocked by weekly cap"
+		fiveHRemaining = 0
 	}
-
-	resetInfo := ""
-	if fallbackResetTime != "" {
-		resetInfo = strings.TrimSpace(formatQuotaReset(fallbackResetTime))
-	}
-	printQuotaBarLine(prefix, modelLabel, fallbackRemaining, resetInfo)
+	printQuotaBarLine(prefix, modelLabel+" 5h", fiveHRemaining, fiveHInfo)
+	printQuotaBarLine(prefix, modelLabel+" 1w", weekly.Remaining, formatBucketResetCompact(weekly.ResetTime, true))
 }
 
 func printQuotaBarLine(prefix, label string, remaining float64, resetInfo string) {
@@ -291,8 +290,12 @@ func cmdCurrent() {
 		fmt.Printf("%s (%s)\n", pTitle, badge)
 		fmt.Printf("    Email  : %s\n", colorize(p.Email, ColorCyan))
 
-		printQuotaLine("Claude", "    ", q.ClaudeHasSummary, q.Claude5h, q.ClaudeWeekly, q.ClaudeRemaining, q.ClaudeResetTime, q.Err)
-		printQuotaLine("Gemini", "    ", q.GeminiHasSummary, q.Gemini5h, q.GeminiWeekly, q.GeminiRemaining, q.GeminiResetTime, q.Err)
+		if q.Err != nil {
+			printQuotaError(q.Err, "    ")
+		} else {
+			printQuotaLine("Claude", "    ", q.ClaudeHasSummary, q.Claude5h, q.ClaudeWeekly)
+			printQuotaLine("Gemini", "    ", q.GeminiHasSummary, q.Gemini5h, q.GeminiWeekly)
+		}
 
 		if idx < len(profiles)-1 {
 			fmt.Println(colorize("    "+strings.Repeat("─", 50), ColorDim))
@@ -300,6 +303,18 @@ func cmdCurrent() {
 	}
 
 	fmt.Println(colorize(strings.Repeat("═", 58), ColorDim))
+	hasActive := false
+	for _, p := range profiles {
+		if p.IsActive {
+			hasActive = true
+			break
+		}
+	}
+	if !hasActive {
+		if activeInfo, _, _ := readActiveTokenInfo(); activeInfo != nil && activeInfo.Email != "" && activeInfo.Email != "Unknown email" {
+			fmt.Printf("%s\n", colorize(fmt.Sprintf("⚠️  Active credentials belong to unsaved account: %s (run 'agys save <name>')", activeInfo.Email), ColorYellow))
+		}
+	}
 	fmt.Println()
 	finishUpdateCheck(800 * time.Millisecond)
 }
@@ -337,9 +352,14 @@ func selectProfileInteractive(profiles []ProfileInfo) int {
 			status := colorize("○ Ready", ColorDim)
 			if p.IsActive {
 				status = colorize("● ACTIVE", ColorBold+ColorGreen)
+				if q.Err != nil {
+					status += " " + colorize("("+formatQuotaErrorShort(q.Err)+")", ColorRed)
+				}
 			} else if p.IsCoolingDown {
 				status = colorize("🟡 "+p.CooldownRemain, ColorYellow)
-			} else if q.Err == nil && q.ClaudeRemaining < 0.05 && q.ClaudeResetTime != "" {
+			} else if q.Err != nil {
+				status = colorize("❌ "+formatQuotaErrorShort(q.Err), ColorRed)
+			} else if q.ClaudeRemaining < 0.05 && q.ClaudeResetTime != "" {
 				if t, err := time.Parse(time.RFC3339, q.ClaudeResetTime); err == nil && time.Until(t) > 5*time.Hour+15*time.Minute {
 					status = colorize("🔴 Weekly Cap", ColorRed)
 				}
