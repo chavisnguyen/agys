@@ -241,37 +241,116 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-func TestFetchProfileQuota_NoFallbackOnAPIError(t *testing.T) {
-	dir := t.TempDir()
-	tokPath := filepath.Join(dir, "mm.json")
+// stubQuotaAPI serves canned responses to quota HTTP calls and records each
+// request as "<rpc> <body>".
+func stubQuotaAPI(t *testing.T, respond func(call string) (int, string)) (tokenPath string, calls *[]string) {
+	t.Helper()
+	tokenPath = filepath.Join(t.TempDir(), "mm.json")
 	future := time.Now().Add(30 * time.Minute).UTC().Format(time.RFC3339)
 	tokJSON := `{"token":{"access_token":"test-access","refresh_token":"test-refresh","expiry":"` + future + `"}}`
-	if err := os.WriteFile(tokPath, []byte(tokJSON), 0600); err != nil {
+	if err := os.WriteFile(tokenPath, []byte(tokJSON), 0600); err != nil {
 		t.Fatal(err)
 	}
 
 	origTransport := quotaHTTPClient.Transport
-	defer func() { quotaHTTPClient.Transport = origTransport }()
-
-	var calledURLs []string
+	t.Cleanup(func() { quotaHTTPClient.Transport = origTransport })
+	calls = &[]string{}
 	quotaHTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		calledURLs = append(calledURLs, req.URL.String())
-		body := `{"error":{"code":403,"message":"No license (#3501)","status":"PERMISSION_DENIED","details":[{"reason":"SUBSCRIPTION_REQUIRED"}]}}`
+		body, _ := io.ReadAll(req.Body)
+		url := req.URL.String()
+		call := url[strings.LastIndex(url, ":")+1:] + " " + string(body)
+		*calls = append(*calls, call)
+		status, resp := respond(call)
 		return &http.Response{
-			StatusCode: http.StatusForbidden,
-			Body:       io.NopCloser(strings.NewReader(body)),
+			StatusCode: status,
+			Body:       io.NopCloser(strings.NewReader(resp)),
 			Header:     make(http.Header),
 		}, nil
 	})
+	return tokenPath, calls
+}
+
+const noLicenseBody = `{"error":{"code":403,"message":"No license (#3501)","status":"PERMISSION_DENIED","details":[{"reason":"SUBSCRIPTION_REQUIRED"}]}}`
+
+func TestFetchProfileQuota_FreeTierRetriesWithProject(t *testing.T) {
+	tokPath, calls := stubQuotaAPI(t, func(call string) (int, string) {
+		switch {
+		case strings.HasPrefix(call, "loadCodeAssist "):
+			return 200, `{"cloudaicompanionProject":"free-proj"}`
+		case strings.Contains(call, `"project":"free-proj"`):
+			return 200, `{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.4,"resetTime":"2026-12-28T11:11:40Z"}]}]}`
+		default:
+			return 403, noLicenseBody
+		}
+	})
 
 	q := fetchProfileQuota(context.Background(), tokPath)
-	if len(calledURLs) != 1 || calledURLs[0] != quotaSummaryURL {
-		t.Fatalf("expected single call to %s with no fallback, got %v", quotaSummaryURL, calledURLs)
+	if q.Err != nil {
+		t.Fatalf("unexpected error: %v (calls %v)", q.Err, *calls)
 	}
-	if q.Err == nil {
-		t.Fatalf("expected non-nil Err on 403 response")
+	if !q.GeminiWeekly.Present || q.GeminiWeekly.Remaining != 0.4 || q.GeminiRemaining != 0.4 {
+		t.Errorf("unexpected weekly quota: %+v", q)
+	}
+	if q.Gemini5h.Present {
+		t.Errorf("free tier has no 5h bucket, got %+v", q.Gemini5h)
+	}
+}
+
+func TestFetchProfileQuota_SurfacesIneligibleReason(t *testing.T) {
+	tokPath, _ := stubQuotaAPI(t, func(call string) (int, string) {
+		if strings.HasPrefix(call, "loadCodeAssist ") {
+			return 200, `{"ineligibleTiers":[{"reasonCode":"VALIDATION_REQUIRED","reasonMessage":"Verify your account to continue."}]}`
+		}
+		return 403, noLicenseBody
+	})
+
+	q := fetchProfileQuota(context.Background(), tokPath)
+	if got := formatQuotaErrorShort(q.Err); got != "403 PERMISSION_DENIED (VALIDATION_REQUIRED)" {
+		t.Errorf("unexpected formatted error: %q", got)
+	}
+	if got := formatQuotaErrorDetail(q.Err); got != "Verify your account to continue." {
+		t.Errorf("unexpected detail: %q", got)
+	}
+}
+
+func TestFetchProfileQuota_KeepsErrorWithoutProject(t *testing.T) {
+	tokPath, calls := stubQuotaAPI(t, func(call string) (int, string) {
+		if strings.HasPrefix(call, "loadCodeAssist ") {
+			return 200, `{}`
+		}
+		return 403, noLicenseBody
+	})
+
+	q := fetchProfileQuota(context.Background(), tokPath)
+	if len(*calls) != 2 {
+		t.Errorf("expected summary + loadCodeAssist only, got %v", *calls)
 	}
 	if got := formatQuotaErrorShort(q.Err); got != "403 PERMISSION_DENIED (SUBSCRIPTION_REQUIRED, #3501)" {
 		t.Errorf("unexpected formatted error: %q", got)
+	}
+}
+
+func TestFetchProfileQuota_NoRetryOnOtherErrors(t *testing.T) {
+	tokPath, calls := stubQuotaAPI(t, func(string) (int, string) {
+		return 429, `{"error":{"code":429,"message":"slow down","status":"RESOURCE_EXHAUSTED"}}`
+	})
+
+	q := fetchProfileQuota(context.Background(), tokPath)
+	if len(*calls) != 1 {
+		t.Errorf("expected a single call, got %v", *calls)
+	}
+	if q.Err == nil {
+		t.Errorf("expected non-nil Err on 429 response")
+	}
+}
+
+func TestSelectSmartProfile_WeeklyOnlyGemini(t *testing.T) {
+	reset := time.Now().Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	tokPath, _ := stubQuotaAPI(t, func(string) (int, string) {
+		return 200, `{"groups":[{"buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.4,"resetTime":"` + reset + `"}]}]}`
+	})
+	profiles := []ProfileInfo{{ProfileName: "a", FilePath: tokPath}, {ProfileName: "b", FilePath: tokPath}}
+	if name, _ := selectSmartProfile(profiles, "a", true); name != "b" {
+		t.Errorf("selected %q, want weekly-only account b", name)
 	}
 }

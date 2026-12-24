@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	oauthTokenURL   = "https://oauth2.googleapis.com/token"
-	quotaSummaryURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+	oauthTokenURL     = "https://oauth2.googleapis.com/token"
+	quotaSummaryURL   = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+	loadCodeAssistURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
 	// quotaSummaryUserAgent must look like a recent Antigravity Hub build or the
 	// backend silently omits the "Gemini Models" bucket group from the response.
 	quotaSummaryUserAgent = "antigravity/hub/2.24.0 (aidev_client; os_type=darwin; arch=arm64; cl=1000335682)"
@@ -84,6 +85,9 @@ type ProfileQuota struct {
 
 // QuotaWindow holds a single quota bucket (either the 5h or the weekly window).
 type QuotaWindow struct {
+	// Present is false when the server did not return this window at all: free-tier
+	// accounts only have a weekly bucket, with no 5h one.
+	Present   bool
 	Remaining float64
 	ResetTime string
 	// Disabled is set by the server when the window does not currently apply
@@ -310,10 +314,14 @@ func fetchProfileQuota(ctx context.Context, tokenFile string) ProfileQuota {
 	return quota
 }
 
-// fetchQuotaSummary calls retrieveUserQuotaSummary, which reports the 5h and
-// weekly buckets separately for both the Gemini group and the Claude/GPT group.
-func fetchQuotaSummary(ctx context.Context, accessToken string) (*QuotaSummaryResponse, int, error) {
-	req, err := http.NewRequestWithContext(ctx, "POST", quotaSummaryURL, bytes.NewBuffer([]byte("{}")))
+// postCodeAssist sends a JSON body to a Code Assist endpoint and returns the raw
+// response. Non-200 responses are returned as a *QuotaAPIError.
+func postCodeAssist(ctx context.Context, endpoint, accessToken string, payload any) ([]byte, int, error) {
+	reqBody, err := json.Marshal(payload)
+	if err != nil {
+		return nil, 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -327,16 +335,79 @@ func fetchQuotaSummary(ctx context.Context, accessToken string) (*QuotaSummaryRe
 	}
 	defer resp.Body.Close()
 
+	body, err := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
 		return nil, resp.StatusCode, parseQuotaAPIError(resp.StatusCode, body)
 	}
+	return body, resp.StatusCode, err
+}
 
-	var summary QuotaSummaryResponse
-	if err := json.NewDecoder(resp.Body).Decode(&summary); err != nil {
-		return nil, resp.StatusCode, fmt.Errorf("failed to decode quota summary response: %w", err)
+// resolveCodeAssistProject returns the project loadCodeAssist assigns to the
+// account. When there is none, the error carries Google's reason if it gave one
+// (e.g. VALIDATION_REQUIRED); otherwise both results are empty.
+func resolveCodeAssistProject(ctx context.Context, accessToken string) (string, error) {
+	payload := map[string]any{"metadata": map[string]string{"ideType": "ANTIGRAVITY"}}
+	body, _, err := postCodeAssist(ctx, loadCodeAssistURL, accessToken, payload)
+	if err != nil {
+		return "", err
 	}
-	return &summary, resp.StatusCode, nil
+	var res struct {
+		Project         string `json:"cloudaicompanionProject"`
+		IneligibleTiers []struct {
+			ReasonCode    string `json:"reasonCode"`
+			ReasonMessage string `json:"reasonMessage"`
+		} `json:"ineligibleTiers"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return "", fmt.Errorf("failed to decode loadCodeAssist response: %w", err)
+	}
+	if res.Project != "" {
+		return res.Project, nil
+	}
+	for _, t := range res.IneligibleTiers {
+		if t.ReasonCode != "" {
+			return "", &QuotaAPIError{
+				StatusCode: http.StatusForbidden,
+				Status:     "PERMISSION_DENIED",
+				Reason:     t.ReasonCode,
+				Message:    strings.TrimSpace(t.ReasonMessage),
+			}
+		}
+	}
+	return "", nil
+}
+
+// fetchQuotaSummaryBody calls retrieveUserQuotaSummary. Paid accounts are answered
+// without a project, but free-tier ones get 403 SUBSCRIPTION_REQUIRED unless the
+// request names their project, so look it up and ask again in that case.
+func fetchQuotaSummaryBody(ctx context.Context, accessToken string) ([]byte, int, error) {
+	body, status, err := postCodeAssist(ctx, quotaSummaryURL, accessToken, struct{}{})
+	var apiErr *QuotaAPIError
+	if !errors.As(err, &apiErr) || apiErr.Reason != "SUBSCRIPTION_REQUIRED" {
+		return body, status, err
+	}
+	project, projErr := resolveCodeAssistProject(ctx, accessToken)
+	if projErr != nil {
+		return nil, status, projErr
+	}
+	if project == "" {
+		return nil, status, err
+	}
+	return postCodeAssist(ctx, quotaSummaryURL, accessToken, map[string]string{"project": project})
+}
+
+// fetchQuotaSummary calls retrieveUserQuotaSummary, which reports the 5h and
+// weekly buckets separately for both the Gemini group and the Claude/GPT group.
+func fetchQuotaSummary(ctx context.Context, accessToken string) (*QuotaSummaryResponse, int, error) {
+	body, status, err := fetchQuotaSummaryBody(ctx, accessToken)
+	if err != nil {
+		return nil, status, err
+	}
+	var summary QuotaSummaryResponse
+	if err := json.Unmarshal(body, &summary); err != nil {
+		return nil, status, fmt.Errorf("failed to decode quota summary response: %w", err)
+	}
+	return &summary, status, nil
 }
 
 // cleanResetTime drops placeholder epoch timestamps (e.g. 1970-01-01T00:00:00Z)
@@ -383,6 +454,7 @@ func applyQuotaSummary(quota *ProfileQuota, summary *QuotaSummaryResponse) {
 		groupLower := strings.ToLower(g.DisplayName)
 		for _, b := range g.Buckets {
 			w := QuotaWindow{
+				Present:   true,
 				Remaining: b.RemainingFraction,
 				ResetTime: cleanResetTime(b.ResetTime),
 				Disabled:  b.Disabled,
@@ -838,7 +910,9 @@ func selectSmartProfileDetailed(profiles []ProfileInfo, activeProfile string, ex
 	var bestGemini *SmartCandidate
 	for i := range candidates {
 		c := &candidates[i]
-		if c.IsLocked || c.IsGeminiWeekly || c.GeminiRemaining < 0.05 {
+		// Weekly-only (free-tier) accounts are fine here: an exhausted weekly
+		// bucket already shows up as GeminiRemaining < 5%.
+		if c.IsLocked || c.GeminiRemaining < 0.05 {
 			continue
 		}
 		if bestGemini == nil || c.GeminiRemaining > bestGemini.GeminiRemaining {
@@ -868,21 +942,9 @@ func fetchRawQuotaSummary(ctx context.Context, tokenFile string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", quotaSummaryURL, bytes.NewBuffer([]byte("{}")))
+	body, _, err := fetchQuotaSummaryBody(ctx, accessToken)
 	if err != nil {
 		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", quotaSummaryUserAgent)
-	resp, err := quotaHTTPClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("api error (%d): %s", resp.StatusCode, string(body))
 	}
 	var pretty bytes.Buffer
 	if json.Indent(&pretty, body, "", "  ") == nil {

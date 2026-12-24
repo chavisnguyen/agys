@@ -234,17 +234,22 @@ func printQuotaLine(modelLabel, prefix string, hasSummary bool, fiveH, weekly Qu
 		return
 	}
 
-	fiveHInfo := formatBucketResetCompact(fiveH.ResetTime, false)
-	fiveHRemaining := fiveH.Remaining
-	// The server sets disabled=true on the 5h bucket once the weekly limit is
-	// hit ("the 5-hour limit does not currently apply"). Nothing is usable
-	// then, so show 0% instead of the misleading 100%.
-	if fiveH.Disabled {
-		fiveHInfo = "blocked by weekly cap"
-		fiveHRemaining = 0
+	// Free-tier accounts have no 5h bucket; skip it instead of showing a fake 0%.
+	if fiveH.Present {
+		fiveHInfo := formatBucketResetCompact(fiveH.ResetTime, false)
+		fiveHRemaining := fiveH.Remaining
+		// The server sets disabled=true on the 5h bucket once the weekly limit is
+		// hit ("the 5-hour limit does not currently apply"). Nothing is usable
+		// then, so show 0% instead of the misleading 100%.
+		if fiveH.Disabled {
+			fiveHInfo = "blocked by weekly cap"
+			fiveHRemaining = 0
+		}
+		printQuotaBarLine(prefix, modelLabel+" 5h", fiveHRemaining, fiveHInfo)
 	}
-	printQuotaBarLine(prefix, modelLabel+" 5h", fiveHRemaining, fiveHInfo)
-	printQuotaBarLine(prefix, modelLabel+" 1w", weekly.Remaining, formatBucketResetCompact(weekly.ResetTime, true))
+	if weekly.Present {
+		printQuotaBarLine(prefix, modelLabel+" 1w", weekly.Remaining, formatBucketResetCompact(weekly.ResetTime, true))
+	}
 }
 
 func printQuotaBarLine(prefix, label string, remaining float64, resetInfo string) {
